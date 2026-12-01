@@ -9,6 +9,10 @@ on:
 permissions:
   contents: write
 
+defaults:
+  run:
+    working-directory: fusion-news-bot
+
 jobs:
   run-briefing:
     runs-on: ubuntu-latest
@@ -21,6 +25,7 @@ jobs:
         with:
           python-version: "3.12"
           cache: "pip"
+          cache-dependency-path: fusion-news-bot/requirements.txt
 
       - name: Install dependencies
         run: |
