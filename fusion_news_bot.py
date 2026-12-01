@@ -76,7 +76,7 @@ RSS_FEEDS: list[FeedConfig] = [
     ),
     FeedConfig(
         "ITER News",
-        "https://www.iter.org/rss/news",
+        "https://www.iter.org/rss.xml",
         limit=5,
     ),
     FeedConfig(
