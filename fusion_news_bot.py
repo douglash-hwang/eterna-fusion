@@ -33,30 +33,57 @@ MODEL_NAME = "gemini-3.8-flash"
 FALLBACK_MODELS: tuple[str, ...] = ("gemini-3.5-flash-lite", "gemini-3.1-flash-lite")
 MAX_SENT_HASHES = 1000
 MAX_BODY_CHARS = 2500
-MAX_ARTICLES_TO_SEND = 10
-MIN_IMPORTANCE = 3
+MAX_DOMESTIC_TO_SEND = 6
+MAX_GLOBAL_TO_SEND = 5
+MIN_IMPORTANCE_DOMESTIC = 2
+MIN_IMPORTANCE_GLOBAL = 3
 REQUEST_TIMEOUT_SECONDS = 15
 
 USER_AGENT = (
     "Mozilla/5.0 (compatible; FusionNewsBot/1.0; +https://github.com)"
 )
 
-RSS_FEEDS: list[tuple[str, str]] = [
-    (
+
+@dataclass(frozen=True)
+class FeedConfig:
+    """RSS feed definition: display name, URL, max entries, and domestic flag."""
+
+    name: str
+    url: str
+    limit: int
+    is_domestic: bool = False
+    keyword_filter: bool = False
+
+
+# Domestic (KR) feeds are listed first so they are collected and analyzed first.
+RSS_FEEDS: list[FeedConfig] = [
+    FeedConfig(
+        "Google News (KR - 일반)",
+        "https://news.google.com/rss/search?q=핵융합+OR+KSTAR+OR+인공태양+when:1d&hl=ko&gl=KR&ceid=KR:ko",
+        limit=15,
+        is_domestic=True,
+    ),
+    FeedConfig(
+        "Google News (KR - 기관/정책)",
+        "https://news.google.com/rss/search?q=%22한국핵융합에너지연구원%22+OR+%22핵융합에너지%22+OR+%22초전도핵융합%22+when:2d&hl=ko&gl=KR&ceid=KR:ko",
+        limit=10,
+        is_domestic=True,
+    ),
+    FeedConfig(
         "Google News (EN)",
         'https://news.google.com/rss/search?q="nuclear+fusion"+OR+"tokamak"+OR+"stellarator"+when:1d&hl=en-US&gl=US&ceid=US:en',
+        limit=10,
     ),
-    (
-        "Google News (KR)",
-        "https://news.google.com/rss/search?q=핵융합+OR+KSTAR+OR+인공태양+when:1d&hl=ko&gl=KR&ceid=KR:ko",
-    ),
-    (
+    FeedConfig(
         "ITER News",
         "https://www.iter.org/rss/news",
+        limit=5,
     ),
-    (
+    FeedConfig(
         "arXiv Plasma Physics",
         "http://export.arxiv.org/rss/physics.plasm-ph",
+        limit=5,
+        keyword_filter=True,
     ),
 ]
 
@@ -75,9 +102,11 @@ SYSTEM_INSTRUCTION = (
     "당신은 핵융합 에너지 연구·기술·산업·투자·정책 분야의 전문 애널리스트입니다. "
     "주어진 기사가 실제 핵융합 에너지(자기/관성 가둠 핵융합, 토카막, 스텔라레이터, "
     "ITER, KSTAR, 민간 핵융합 스타트업, 관련 정책 및 연구 논문 등)와 관련이 있는지 "
-    "엄격히 판별하고, 한국어로 정확하게 제목을 번역·정제하고 3줄로 요약하세요. "
+    "엄격히 판별하고, 한국어로 정확하게 제목을 번역·정제하고 2~3줄로 요약하세요. "
     "Tokamak, Stellarator, Q값, 삼중수소(Tritium), 플라즈마, 디버터(Divertor) 등 "
-    "핵심 전문 용어는 원어 또는 표준 한국어 기술 용어를 살려 작성하세요."
+    "핵심 전문 용어는 원어 또는 표준 한국어 기술 용어를 살려 작성하세요. "
+    "기사가 한국 언론의 보도이거나 한국 기관·기업·대학·정부 정책(예: KSTAR, "
+    "한국핵융합에너지연구원, 과기정통부)과 관련되면 is_domestic=True로 표시하세요."
 )
 
 
@@ -87,11 +116,14 @@ class ArticleAnalysis(BaseModel):
     is_relevant: bool = Field(
         description="실제 핵융합 에너지 연구·기술·산업·투자·정책 관련 여부"
     )
+    is_domestic: bool = Field(
+        description="한국 언론 보도이거나 한국 기관/기업/정책 관련 기사 여부"
+    )
     category: Literal[
         "연구/기술",
         "민간투자/스타트업",
         "정책/국제협력",
-        "국내동향",
+        "산업/인프라",
         "기타",
     ] = Field(description="기사 카테고리")
     importance: int = Field(
@@ -101,7 +133,7 @@ class ArticleAnalysis(BaseModel):
     )
     title_ko: str = Field(description="자연스러운 한국어 기사 제목")
     summary_ko: str = Field(
-        description="핵심 용어(Tokamak, Q값, 삼중수소 등)를 살린 한국어 3줄 요약"
+        description="핵심 용어(Tokamak, Q값, 삼중수소 등)를 살린 한국어 2~3줄 요약"
     )
 
 
@@ -114,6 +146,7 @@ class CandidateArticle:
     title: str
     url: str
     rss_summary: str
+    from_domestic_feed: bool = False
     content: str = ""
 
 
@@ -123,6 +156,21 @@ class AnalyzedArticle:
 
     article: CandidateArticle
     analysis: ArticleAnalysis
+
+    @property
+    def is_domestic(self) -> bool:
+        """True if the LLM flagged it domestic or it came from a KR feed."""
+        return self.analysis.is_domestic or self.article.from_domestic_feed
+
+    @property
+    def is_selected(self) -> bool:
+        """Apply tiered importance thresholds (domestic >= 2, global >= 3)."""
+        if not self.analysis.is_relevant:
+            return False
+        threshold = (
+            MIN_IMPORTANCE_DOMESTIC if self.is_domestic else MIN_IMPORTANCE_GLOBAL
+        )
+        return self.analysis.importance >= threshold
 
 
 def compute_url_hash(url: str) -> str:
@@ -185,11 +233,13 @@ def fetch_rss_candidates(sent_hashes: set[str]) -> list[CandidateArticle]:
     candidates: list[CandidateArticle] = []
     batch_seen_hashes = set(sent_hashes)
 
-    for source_name, feed_url in RSS_FEEDS:
+    for feed_cfg in RSS_FEEDS:
+        source_name = feed_cfg.name
         logger.info("Fetching RSS feed: %s", source_name)
+        taken = 0
         try:
             resp = requests.get(
-                feed_url,
+                feed_cfg.url,
                 headers={"User-Agent": USER_AGENT},
                 timeout=REQUEST_TIMEOUT_SECONDS,
             )
@@ -203,6 +253,8 @@ def fetch_rss_candidates(sent_hashes: set[str]) -> list[CandidateArticle]:
         logger.info("  -> %d entries retrieved from %s", len(entries), source_name)
 
         for entry in entries:
+            if taken >= feed_cfg.limit:
+                break
             url = (entry.get("link") or "").strip()
             title = clean_html_text(entry.get("title") or "")
             raw_summary = entry.get("summary") or entry.get("description") or ""
@@ -211,7 +263,7 @@ def fetch_rss_candidates(sent_hashes: set[str]) -> list[CandidateArticle]:
             if not url or not title:
                 continue
 
-            if source_name == "arXiv Plasma Physics":
+            if feed_cfg.keyword_filter:
                 combined = f"{title} {summary}"
                 if not ARXIV_KEYWORD_PATTERN.search(combined):
                     continue
@@ -225,6 +277,7 @@ def fetch_rss_candidates(sent_hashes: set[str]) -> list[CandidateArticle]:
                 continue
 
             batch_seen_hashes.add(url_hash)
+            taken += 1
             candidates.append(
                 CandidateArticle(
                     url_hash=url_hash,
@@ -232,6 +285,7 @@ def fetch_rss_candidates(sent_hashes: set[str]) -> list[CandidateArticle]:
                     title=title,
                     url=url,
                     rss_summary=summary,
+                    from_domestic_feed=feed_cfg.is_domestic,
                 )
             )
 
@@ -304,10 +358,39 @@ def analyze_article(
     return None
 
 
-def build_slack_payload(selected: list[AnalyzedArticle]) -> dict:
-    """Build a Slack Block Kit payload for the top selected fusion articles."""
+def _article_block(idx: int, item: AnalyzedArticle) -> dict:
+    """Render one analyzed article as a Slack mrkdwn section block."""
+    art = item.article
+    ana = item.analysis
+    stars = "★" * ana.importance + "☆" * (5 - ana.importance)
+    safe_title = escape_slack_mrkdwn(ana.title_ko)
+    safe_summary = escape_slack_mrkdwn(ana.summary_ko)
+    safe_source = escape_slack_mrkdwn(art.source)
+    return {
+        "type": "section",
+        "text": {
+            "type": "mrkdwn",
+            "text": (
+                f"*{idx}. <{art.url}|{safe_title}>*\n"
+                f"`{ana.category}` | 중요도: {stars} ({ana.importance}/5) | 출처: {safe_source}\n"
+                f"{safe_summary}"
+            ),
+        },
+    }
+
+
+def _section_header(text: str) -> dict:
+    return {"type": "section", "text": {"type": "mrkdwn", "text": f"*{text}*"}}
+
+
+def build_slack_payload(
+    domestic: list[AnalyzedArticle],
+    overseas: list[AnalyzedArticle],
+) -> dict:
+    """Build a Block Kit payload: domestic section first, then global section."""
     kst = timezone(timedelta(hours=9))
     today_str = datetime.now(kst).strftime("%Y-%m-%d %H:%M KST")
+    total = len(domestic) + len(overseas)
 
     blocks: list[dict] = [
         {
@@ -323,38 +406,36 @@ def build_slack_payload(selected: list[AnalyzedArticle]) -> dict:
             "elements": [
                 {
                     "type": "mrkdwn",
-                    "text": f"기준 시각: *{today_str}* | 선별 기사: *{len(selected)}건*",
+                    "text": (
+                        f"기준 시각: *{today_str}* | 국내 *{len(domestic)}건* · "
+                        f"해외 *{len(overseas)}건* (총 {total}건)"
+                    ),
                 }
             ],
         },
         {"type": "divider"},
+        _section_header("🇰🇷 국내 핵융합 주요 뉴스"),
     ]
 
-    for idx, item in enumerate(selected, start=1):
-        art = item.article
-        ana = item.analysis
-        stars = "★" * ana.importance + "☆" * (5 - ana.importance)
-        safe_title = escape_slack_mrkdwn(ana.title_ko)
-        safe_summary = escape_slack_mrkdwn(ana.summary_ko)
-        safe_source = escape_slack_mrkdwn(art.source)
-
+    if domestic:
+        blocks.extend(_article_block(i, item) for i, item in enumerate(domestic, 1))
+    else:
         blocks.append(
-            {
-                "type": "section",
-                "text": {
-                    "type": "mrkdwn",
-                    "text": (
-                        f"*{idx}. <{art.url}|{safe_title}>*\n"
-                        f"`{ana.category}` | 중요도: {stars} ({ana.importance}/5) | 출처: {safe_source}\n"
-                        f"{safe_summary}"
-                    ),
-                },
-            }
+            {"type": "context", "elements": [{"type": "mrkdwn", "text": "오늘은 선별된 국내 뉴스가 없습니다."}]}
         )
-        blocks.append({"type": "divider"})
+
+    blocks.append({"type": "divider"})
+    blocks.append(_section_header("🌐 해외 핵심 동향"))
+
+    if overseas:
+        blocks.extend(_article_block(i, item) for i, item in enumerate(overseas, 1))
+    else:
+        blocks.append(
+            {"type": "context", "elements": [{"type": "mrkdwn", "text": "오늘은 선별된 해외 뉴스가 없습니다."}]}
+        )
 
     return {
-        "text": f"일일 핵융합 뉴스 브리핑 ({len(selected)}건)",
+        "text": f"일일 핵융합 뉴스 브리핑 (국내 {len(domestic)}건 · 해외 {len(overseas)}건)",
         "blocks": blocks,
     }
 
@@ -420,31 +501,42 @@ def main() -> int:
 
         processed_hashes.append(article.url_hash)
         logger.info(
-            "  -> relevant=%s, category=%s, importance=%d",
+            "  -> relevant=%s, domestic=%s, category=%s, importance=%d",
             analysis.is_relevant,
+            analysis.is_domestic,
             analysis.category,
             analysis.importance,
         )
-        if analysis.is_relevant and analysis.importance >= MIN_IMPORTANCE:
-            analyzed_items.append(AnalyzedArticle(article=article, analysis=analysis))
+        item = AnalyzedArticle(article=article, analysis=analysis)
+        if item.is_selected:
+            analyzed_items.append(item)
 
-    selected = sorted(
-        analyzed_items,
-        key=lambda item: item.analysis.importance,
-        reverse=True,
-    )[:MAX_ARTICLES_TO_SEND]
+    def by_importance(items: list[AnalyzedArticle]) -> list[AnalyzedArticle]:
+        return sorted(items, key=lambda it: it.analysis.importance, reverse=True)
 
-    logger.info("Selected %d articles for Slack briefing.", len(selected))
+    domestic = by_importance([it for it in analyzed_items if it.is_domestic])[
+        :MAX_DOMESTIC_TO_SEND
+    ]
+    overseas = by_importance([it for it in analyzed_items if not it.is_domestic])[
+        :MAX_GLOBAL_TO_SEND
+    ]
 
-    if selected:
-        payload = build_slack_payload(selected)
+    logger.info(
+        "Selected %d domestic + %d global articles for Slack briefing.",
+        len(domestic),
+        len(overseas),
+    )
+
+    if domestic or overseas:
+        payload = build_slack_payload(domestic, overseas)
         try:
             send_slack_message(slack_webhook_url, payload)
         except Exception as exc:
+            # Do not persist hashes so the articles are retried on the next run.
             logger.error("Failed to send Slack message: %s", exc)
             return 1
     else:
-        logger.info("No relevant articles with importance >= %d; skipping Slack send.", MIN_IMPORTANCE)
+        logger.info("No articles passed the importance thresholds; skipping Slack send.")
 
     if processed_hashes:
         updated = save_sent_hashes(existing_hashes, processed_hashes)
