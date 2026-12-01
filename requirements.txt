@@ -1,0 +1,5 @@
+feedparser
+trafilatura
+google-genai>=2.25.0
+pydantic
+requests
