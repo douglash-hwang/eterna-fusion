@@ -30,6 +30,7 @@ BASE_DIR = Path(__file__).resolve().parent
 SENT_ARTICLES_PATH = BASE_DIR / "sent_articles.json"
 
 MODEL_NAME = "gemini-3.8-flash"
+FALLBACK_MODELS: tuple[str, ...] = ("gemini-3.5-flash-lite", "gemini-3.1-flash-lite")
 MAX_SENT_HASHES = 1000
 MAX_BODY_CHARS = 2500
 MAX_ARTICLES_TO_SEND = 10
@@ -261,8 +262,9 @@ def extract_article_body(article: CandidateArticle) -> str:
 def analyze_article(
     client: genai.Client,
     article: CandidateArticle,
+    model_candidates: list[str],
 ) -> ArticleAnalysis | None:
-    """Analyze a single article with Gemini Structured Output."""
+    """Analyze a single article with Gemini Structured Output, falling back on transient errors."""
     prompt = (
         f"출처: {article.source}\n"
         f"원문 제목: {article.title}\n"
@@ -270,25 +272,36 @@ def analyze_article(
         f"본문 (또는 요약):\n{article.content}"
     )
 
-    try:
-        interaction = client.interactions.create(
-            model=MODEL_NAME,
-            system_instruction=SYSTEM_INSTRUCTION,
-            input=prompt,
-            response_format={
-                "type": "text",
-                "mime_type": "application/json",
-                "schema": ArticleAnalysis.model_json_schema(),
-            },
-            store=False,
-        )
-        if not interaction.output_text:
-            logger.warning("Empty LLM output for %s", article.url)
-            return None
-        return ArticleAnalysis.model_validate_json(interaction.output_text)
-    except Exception as exc:
-        logger.warning("Gemini analysis failed for '%s': %s", article.title, exc)
-        return None
+    for model_name in list(model_candidates):
+        try:
+            interaction = client.interactions.create(
+                model=model_name,
+                system_instruction=SYSTEM_INSTRUCTION,
+                input=prompt,
+                response_format={
+                    "type": "text",
+                    "mime_type": "application/json",
+                    "schema": ArticleAnalysis.model_json_schema(),
+                },
+                store=False,
+            )
+            if not interaction.output_text:
+                logger.warning("Empty LLM output for %s (%s)", article.url, model_name)
+                continue
+            if model_candidates[0] != model_name:
+                # Prioritize the responsive model for remaining articles in this run.
+                model_candidates.remove(model_name)
+                model_candidates.insert(0, model_name)
+            return ArticleAnalysis.model_validate_json(interaction.output_text)
+        except Exception as exc:
+            logger.warning(
+                "Gemini analysis failed with %s for '%s': %s",
+                model_name,
+                article.title,
+                exc,
+            )
+
+    return None
 
 
 def build_slack_payload(selected: list[AnalyzedArticle]) -> dict:
@@ -394,13 +407,14 @@ def main() -> int:
         return 0
 
     client = genai.Client(api_key=gemini_api_key)
+    model_candidates = [MODEL_NAME, *FALLBACK_MODELS]
     analyzed_items: list[AnalyzedArticle] = []
     processed_hashes: list[str] = []
 
     for idx, article in enumerate(candidates, start=1):
         logger.info("[%d/%d] Processing: %s", idx, len(candidates), article.title)
         article.content = extract_article_body(article)
-        analysis = analyze_article(client, article)
+        analysis = analyze_article(client, article, model_candidates)
         if analysis is None:
             continue
 
