@@ -4,6 +4,8 @@ on:
   schedule:
     # Daily at 23:30 UTC (08:30 KST)
     - cron: "30 23 * * *"
+    # Backup at 01:30 UTC (10:30 KST); the bot skips if today's run already completed.
+    - cron: "30 1 * * *"
   workflow_dispatch:
 
 permissions:
@@ -38,14 +40,15 @@ jobs:
           SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
         run: python fusion_news_bot.py
 
-      - name: Commit and push sent_articles.json
+      - name: Commit and push run state
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add sent_articles.json
+          if [ -f last_run_date.txt ]; then git add last_run_date.txt; fi
           if ! git diff --staged --quiet; then
-            git commit -m "chore: update sent_articles.json [skip ci]"
+            git commit -m "chore: update sent_articles.json and last_run_date.txt [skip ci]"
             git push
           else
-            echo "No changes to sent_articles.json"
+            echo "No changes to run state"
           fi

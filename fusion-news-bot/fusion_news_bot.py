@@ -28,6 +28,8 @@ logger = logging.getLogger(__name__)
 
 BASE_DIR = Path(__file__).resolve().parent
 SENT_ARTICLES_PATH = BASE_DIR / "sent_articles.json"
+LAST_RUN_PATH = BASE_DIR / "last_run_date.txt"
+KST = timezone(timedelta(hours=9))
 
 MODEL_NAME = "gemini-3.8-flash"
 FALLBACK_MODELS: tuple[str, ...] = ("gemini-3.5-flash-lite", "gemini-3.1-flash-lite")
@@ -466,7 +468,32 @@ def load_dotenv_if_present(dotenv_path: Path = BASE_DIR / ".env") -> None:
             os.environ.setdefault(key, value)
 
 
+def today_kst() -> str:
+    """Return today's date in KST as an ISO string."""
+    return datetime.now(KST).date().isoformat()
+
+
+def already_ran_today() -> bool:
+    """Return True if a run already completed today (KST)."""
+    if not LAST_RUN_PATH.exists():
+        return False
+    return LAST_RUN_PATH.read_text(encoding="utf-8").strip() == today_kst()
+
+
 def main() -> int:
+    """Run the pipeline once per KST day for scheduled runs; manual runs always run."""
+    is_scheduled = os.environ.get("GITHUB_EVENT_NAME") == "schedule"
+    if is_scheduled and already_ran_today():
+        logger.info("Already ran today (%s); skipping this scheduled run.", today_kst())
+        return 0
+
+    exit_code = run_pipeline()
+    if exit_code == 0:
+        LAST_RUN_PATH.write_text(today_kst() + "\n", encoding="utf-8")
+    return exit_code
+
+
+def run_pipeline() -> int:
     """Run the end-to-end fusion news collection, analysis, and Slack pipeline."""
     load_dotenv_if_present()
     gemini_api_key = os.environ.get("GEMINI_API_KEY", "").strip()
