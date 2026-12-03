@@ -7,6 +7,11 @@ on:
     # Backup at 01:30 UTC (10:30 KST); the bot skips if today's run already completed.
     - cron: "30 1 * * *"
   workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Log the briefing instead of sending it to Slack (no state saved)"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -38,16 +43,17 @@ jobs:
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          DRY_RUN: ${{ inputs.dry_run && '1' || '' }}
         run: python fusion_news_bot.py
 
       - name: Commit and push run state
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add sent_articles.json
+          git add sent_articles.json sent_stories.json
           if [ -f last_run_date.txt ]; then git add last_run_date.txt; fi
           if ! git diff --staged --quiet; then
-            git commit -m "chore: update sent_articles.json and last_run_date.txt [skip ci]"
+            git commit -m "chore: update run state [skip ci]"
             git push
           else
             echo "No changes to run state"
